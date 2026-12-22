@@ -1,0 +1,204 @@
+diff --color -ruN a/common/dialer/default.go b/common/dialer/default.go
+--- a/common/dialer/default.go	2026-12-22 17:52:22
++++ b/common/dialer/default.go	2026-12-22 17:52:22
+@@ -43,6 +43,7 @@
+ 	netns                  string
+ 	tcpFastOpen            bool
+ 	bindInterface          string
++	defenseMarked          bool
+ 	autoDetectBindFunc     control.Func
+ 	connectionManager      adapter.ConnectionManager
+ 	networkManager         adapter.NetworkManager
+@@ -74,6 +75,7 @@
+ 		fallbackNetworkType    []C.InterfaceType
+ 		networkFallbackDelay   time.Duration
+ 		autoDetectBindFunc     control.Func
++		defenseMarked          bool
+ 	)
+ 	if networkManager != nil {
+ 		interfaceFinder = networkManager.InterfaceFinder()
+@@ -93,6 +95,11 @@
+ 		dialer.Control = control.Append(dialer.Control, bindFunc)
+ 		listener.Control = control.Append(listener.Control, bindFunc)
+ 		bindInterface = options.BindInterface
++		if options.NetNs == "" && options.Inet4BindAddress == nil && options.UDPBindPort == 0 {
++			defenseMarked = true
++			dialer.Control = control.Append(dialer.Control, control.Append(defenseMark, defenseBind))
++			listener.Control = control.Append(listener.Control, defenseMark)
++		}
+ 	}
+ 	if options.RoutingMark > 0 {
+ 		if !C.IsLinux {
+@@ -252,6 +259,7 @@
+ 		netns:                  options.NetNs,
+ 		tcpFastOpen:            options.TCPFastOpen,
+ 		bindInterface:          bindInterface,
++		defenseMarked:          defenseMarked,
+ 		autoDetectBindFunc:     autoDetectBindFunc,
+ 		connectionManager:      connectionManager,
+ 		networkManager:         networkManager,
+@@ -393,6 +401,8 @@
+ 			}
+ 			if destination.IsIPv6() {
+ 				return listenConfig.ListenPacket(ctx, N.NetworkUDP, d.udpAddr6)
++			} else if d.defenseMarked {
++				return defenseListenPacket(ctx, listenConfig)
+ 			} else if destination.IsIPv4() && !destination.Addr.IsUnspecified() {
+ 				return listenConfig.ListenPacket(ctx, N.NetworkUDP+"4", d.udpAddr4)
+ 			} else {
+diff --color -ruN a/common/dialer/defense_mark.go b/common/dialer/defense_mark.go
+--- a/common/dialer/defense_mark.go	1970-01-01 01:00:00
++++ b/common/dialer/defense_mark.go	2026-12-22 17:52:22
+@@ -0,0 +1,68 @@
++package dialer
++
++import (
++	"context"
++	"errors"
++	"math/rand/v2"
++	"net"
++	"strconv"
++	"strings"
++	"syscall"
++
++	"github.com/sagernet/sing/common/control"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// Defense: sockets that leave on a chosen interface carry a mark the macOS firewall can read from
++// the packet alone: a source port in a reserved range and one TOS bit. The firewall then never has
++// to look up the owner of a socket, which can lock up the whole Mac.
++// Without the mark the firewall drops the packet, so every failure here blocks instead of leaking.
++// Only IPv4: the firewall refuses all IPv6.
++const (
++	defensePortFirst = 24576
++	defensePortCount = 8192 // below the range macOS and Linux hand out to other programs
++	defenseTOS       = 0x10
++	defenseTries     = 256
++)
++
++func defensePort() int { return defensePortFirst + rand.IntN(defensePortCount) }
++
++func defenseMark(network, _ string, conn syscall.RawConn) error {
++	if !strings.HasSuffix(network, "4") {
++		return nil
++	}
++	return control.Raw(conn, func(fd uintptr) error {
++		return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, defenseTOS)
++	})
++}
++
++func defenseBind(network, _ string, conn syscall.RawConn) error {
++	if !strings.HasSuffix(network, "4") {
++		return nil
++	}
++	return control.Raw(conn, func(fd uintptr) error {
++		var err error
++		for range defenseTries {
++			err = syscall.Bind(int(fd), &syscall.SockaddrInet4{Port: defensePort()})
++			if !errors.Is(err, syscall.EADDRINUSE) {
++				return err
++			}
++		}
++		return err
++	})
++}
++
++// Go binds a listening socket itself, after the control function, so the port goes in the address.
++func defenseListenPacket(ctx context.Context, config net.ListenConfig) (net.PacketConn, error) {
++	var (
++		conn net.PacketConn
++		err  error
++	)
++	for range defenseTries {
++		conn, err = config.ListenPacket(ctx, N.NetworkUDP+"4", "0.0.0.0:"+strconv.Itoa(defensePort()))
++		if !errors.Is(err, syscall.EADDRINUSE) {
++			return conn, err
++		}
++	}
++	return nil, err
++}
+diff --color -ruN a/common/dialer/defense_mark_test.go b/common/dialer/defense_mark_test.go
+--- a/common/dialer/defense_mark_test.go	1970-01-01 01:00:00
++++ b/common/dialer/defense_mark_test.go	2026-12-22 17:55:38
+@@ -0,0 +1,80 @@
++package dialer
++
++import (
++	"context"
++	"net"
++	"runtime"
++	"syscall"
++	"testing"
++
++	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++func checkMark(t *testing.T, conn any, addr net.Addr) {
++	t.Helper()
++	port := int(M.SocksaddrFromNet(addr).Port)
++	if port < defensePortFirst || port >= defensePortFirst+defensePortCount {
++		t.Fatal("port outside the range: ", port)
++	}
++	raw, err := conn.(syscall.Conn).SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw.Control(func(fd uintptr) {
++		tos, err := syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS)
++		if err != nil || tos != defenseTOS {
++			t.Fatal("tos: ", tos, err)
++		}
++	})
++}
++
++// Uses only the loopback interface.
++func TestDefenseMark(t *testing.T) {
++	loopback := "lo"
++	if runtime.GOOS == "darwin" {
++		loopback = "lo0"
++	}
++	var options option.DialerOptions
++	options.BindInterface = loopback
++	d, err := NewDefault(context.Background(), options)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tcp.Close()
++	go func() {
++		for {
++			conn, err := tcp.Accept()
++			if err != nil {
++				return
++			}
++			defer conn.Close()
++		}
++	}()
++	target := M.SocksaddrFromNet(tcp.Addr())
++	for range 300 {
++		conn, err := d.DialContext(context.Background(), N.NetworkTCP, target)
++		if err != nil {
++			t.Fatal(err)
++		}
++		checkMark(t, conn, conn.LocalAddr())
++		defer conn.Close()
++		conn, err = d.DialContext(context.Background(), N.NetworkUDP, target)
++		if err != nil {
++			t.Fatal(err)
++		}
++		checkMark(t, conn.(*udpConn).Conn, conn.LocalAddr())
++		defer conn.Close()
++		packet, err := d.ListenPacket(context.Background(), target)
++		if err != nil {
++			t.Fatal(err)
++		}
++		checkMark(t, packet, packet.LocalAddr())
++		defer packet.Close()
++	}
++}

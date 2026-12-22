@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+# Accepts only the rule forms Defense uses and enforces them with nftables.
+import sys,re,subprocess,os
+a=sys.argv[1:]; saved='/run/pf.rules'
+def rule(l):
+    l=re.sub(r'#.*','',l).strip()
+    if not l: return None
+    m=re.match(r'^(pass|block return|block drop) out quick(.*)$',l)
+    if not m: sys.exit('bad rule '+l)
+    act={'pass':'accept','block return':'reject','block drop':'counter drop'}[m[1]]; r=m[2]; o=[]
+    r=r.replace(' on lo0 ',' on lo ')
+    x=re.search(r' on (\{[^}]*\}|\S+)',r)
+    if x: o.append('oifname '+('{ '+', '.join(x[1].strip('{} ').split())+' }' if x[1][0]=='{' else '"%s"'%x[1]))
+    if re.search(r'\binet6\b',r): o.append('meta nfproto ipv6')
+    if re.search(r'\binet\b',r): o.append('meta nfproto ipv4')
+    x=re.search(r'proto (\{[^}]*\}|\S+)',r)
+    if x: o.append('meta l4proto { '+', '.join(x[1].strip('{} ').split())+' }')
+    x=re.search(r'to \{ ([0-9./ ]+)\} no',r)
+    if x: o.append('ip daddr { '+', '.join(x[1].split())+' }')
+    x=re.search(r'from any port (\d+(?::\d+)?)',r)
+    if x: o.append('th sport '+x[1].replace(':','-'))
+    # Like PF, a TOS value matches when it shares a bit with the packet.
+    x=re.search(r'\btos (0x[0-9a-f]+)',r)
+    if x: o.append('@nh,8,8 & %s != 0'%x[1])
+    if ' flags /S ' in r: o.append('tcp flags & syn == 0')
+    x=re.search(r'to any port (\{[^}]*\}|\S+)',r)
+    if x: o.append('th dport { '+', '.join(x[1].strip('{} ').split())+' }')
+    if re.search(r'\b(group|user)\b',r): sys.exit('this rule can lock up the Mac '+l)
+    return ' '.join(o+[act])
+def nft(t): subprocess.run(['nft','-f','-'],input=t,text=True,check=True)
+off='/run/pf.off'
+def load(rs): nft('table inet pf {}\nflush table inet pf\ntable inet pf { chain out { type filter hook output priority 0; policy accept;\n'+'\n'.join(rs)+'\n}\n}\n')
+if '-f' in a:
+    if os.path.exists('/run/pf.fail'): sys.exit(1)
+    text=open(a[a.index('-f')+1]).read(); rs=[r for r in map(rule,text.splitlines()) if r]
+    if '-n' not in a:
+        open(saved,'w').write(text); os.path.exists(off) or load(rs)
+elif '-d' in a: nft('table inet pf {}\nflush table inet pf\n'); open(off,'w').close() # another tool switches PF off
+elif '-E' in a:
+    if os.path.exists(off):
+        os.remove(off); load([r for r in map(rule,open(saved).read().splitlines()) if r] if os.path.exists(saved) else [])
+    print('Token : 4242')
+elif '-si' in a: print('Status: Disabled' if os.path.exists(off) else 'Status: Enabled for 0 days')
+elif '-X' in a: pass
+elif '-F' in a:
+    if 'rules' in a: nft('table inet pf {}\nflush table inet pf\n'); open(saved,'w').close()
+elif 'Anchors' in a: print('  com.apple/000.Defense')
+elif '-sr' in a:
+    if '-a' in a: sys.stdout.write(open(saved).read() if os.path.exists(saved) else '')
+    else: print('anchor "com.apple/*" all')

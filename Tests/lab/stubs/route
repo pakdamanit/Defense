@@ -1,0 +1,10 @@
+#!/bin/bash
+# route -n add|change|delete -inet -net NET -interface IF   or   route -n get [-ifscope IF] IP
+case "$2" in
+get) if [ "$3" = -ifscope ]; then
+    # Like macOS: a route that covers 0.0.0.0 hides the default gateway from traffic tied to an interface.
+    ip -4 route | grep -Eq '^0\.0\.0\.0/[1-8] ' || echo "  interface: $4"
+  else ip route get "$3" | sed -n 's/.* dev \([^ ]*\).*/  interface: \1/p'; fi;;
+change) ip route replace "$5" dev "$7";;
+*) ip route "$2" "$5" dev "$7";;
+esac

@@ -1,0 +1,9 @@
+#!/bin/bash
+f=/run/dns.manual
+case "$1" in
+-listnetworkserviceorder) printf '(1) Lab Wi-Fi\n(Hardware Port: Wi-Fi, Device: eth0)\n';;
+-getdnsservers) if [ -s $f ]; then cat $f; else echo "There aren't any DNS Servers set on $2."; fi;;
+-setdnsservers) shift 2
+  if [ "$1" = empty ]; then : >$f; echo "nameserver 45.90.0.2" >/etc/resolv.conf
+  else printf '%s\n' "$@" >$f; { echo "options timeout:2 attempts:1"; sed 's/^/nameserver /' $f; } >/etc/resolv.conf; fi;;
+esac

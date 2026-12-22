@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="base" x1="150" y1="80" x2="880" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#152B55"/>
+      <stop offset="0.52" stop-color="#0A1735"/>
+      <stop offset="1" stop-color="#050B20"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="230" y1="160" x2="790" y2="850" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#81FFF0"/>
+      <stop offset="0.45" stop-color="#20D9CF"/>
+      <stop offset="1" stop-color="#1387B2"/>
+    </linearGradient>
+    <linearGradient id="face" x1="350" y1="220" x2="700" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#D7FFF8"/>
+      <stop offset="0.34" stop-color="#66F4E2"/>
+      <stop offset="1" stop-color="#17AEB6"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="390" y1="260" x2="670" y2="540" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity=".72"/>
+      <stop offset="1" stop-color="#C5FFF8" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- deep ink macOS-style tile -->
+  <rect x="100" y="115" width="824" height="824" rx="188" fill="#020711" opacity=".14"/>
+  <rect x="100" y="100" width="824" height="824" rx="188" fill="url(#base)"/>
+  <rect x="104" y="104" width="816" height="816" rx="184" fill="none" stroke="#799CCA" stroke-opacity=".20" stroke-width="5"/>
+  <g transform="translate(51.2 47) scale(.9)">
+  <!-- shield drop shadow -->
+  <path d="M512 168 761 265v205c0 180-108 322-249 391-141-69-249-211-249-391V265l249-97Z" fill="#010610" opacity=".58" transform="translate(0 19)"/>
+  <!-- shield luminous border -->
+  <path d="M512 145 785 251v218c0 195-119 351-273 426-154-75-273-231-273-426V251l273-106Z" fill="url(#edge)"/>
+  <!-- shield inner face -->
+  <path d="M512 185 744 275v194c0 164-98 297-232 367-134-70-232-203-232-367V275l232-90Z" fill="url(#face)"/>
+  <!-- faceted left plane -->
+  <path d="M512 185v651c-134-70-232-203-232-367V275l232-90Z" fill="#0B9FAF" opacity=".42"/>
+  <path d="M512 185v651c134-70 232-203 232-367V275l-232-90Z" fill="#B8FFF3" opacity=".14"/>
+  <path d="M512 185 744 275 512 372 280 275Z" fill="url(#shine)" opacity=".56"/>
+  <!-- negative-space D and heartbeat mark -->
+  <path d="M438 329h69c122 0 197 69 197 177s-75 177-197 177h-69V329Zm69 68v218h10c77 0 118-38 118-109s-41-109-118-109h-10Z" fill="#061733" transform="translate(-42 0)"/>
+  <path d="M340 525h62l25-48 38 101 45-151 38 98h136" fill="none" stroke="#E1FFFA" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" opacity=".94"/>
+  <circle cx="340" cy="525" r="10" fill="#E1FFFA"/>
+  <circle cx="684" cy="525" r="10" fill="#E1FFFA"/>
+  <!-- small specular accent -->
+  <path d="M332 280 512 210v35l-180 70Z" fill="#FFFFFF" opacity=".26"/>
+  </g>
+</svg>

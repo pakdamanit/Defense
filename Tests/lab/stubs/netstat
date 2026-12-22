@@ -1,0 +1,2 @@
+#!/bin/bash
+ip -4 route show default | awk '{print "default", $3, "UGScg", $5}'

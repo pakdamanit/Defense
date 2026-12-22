@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.build-stage.*
+Defense.app/
+# old experiment with downloaded archives
+/tunnel-test/
+# private notes
+/PROJECT_REQUESTS_FA.md
+/ROADMAP_FA.md
