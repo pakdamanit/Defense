@@ -9,6 +9,8 @@ import AppKit
     enum Work { case on, off, apply }
     @Published private(set) var work: Work?
     var working: Bool { work != nil }
+    @Published private(set) var retrying = false
+    static var retryDelay: UInt64 = 2_000_000_000
     @Published private(set) var ready = Guard.ready
     @Published var problem = ""
     @Published var snap = Snapshot()
@@ -127,13 +129,23 @@ import AppKit
         Task {
             do {
                 // A closed VPN app is fine: Defense blocks now and waits at the port the app used before.
-                let port = try await Task.detached(priority: .userInitiated) { () -> Int in
-                    guard next != .off else { try Guard.turnOff(); return 0 }
-                    let port = wanted ?? (chosen > 0 ? chosen : Probe.findPort() ?? (last > 0 ? last : Probe.usualPorts[0]))
-                    try Guard.turnOn(routes: routes, port: port)
-                    return port
-                }.value
+                func attempt() async throws -> Int {
+                    try await Task.detached(priority: .userInitiated) { () -> Int in
+                        guard next != .off else { try Guard.turnOff(); return 0 }
+                        let port = wanted ?? Probe.pick(chosen: chosen, used: next == .apply ? last : 0) ?? (last > 0 ? last : Probe.usualPorts[0])
+                        try Guard.turnOn(routes: routes, port: port)
+                        return port
+                    }.value
+                }
+                let port: Int
+                do { port = try await attempt() }
+                catch let issue as Issue where issue.again && next != .off {
+                    retrying = true // once, not forever
+                    try? await Task.sleep(nanoseconds: Model.retryDelay)
+                    port = try await attempt()
+                }
                 if next != .off {
+                    followed = 0
                     applied = signature
                     appliedPort = port
                     UserDefaults.standard.set(signature, forKey: "applied")
@@ -144,6 +156,7 @@ import AppKit
             if state == .on { stopResume() }
             ready = Guard.ready
             work = nil
+            retrying = false
             if state != .on { protectedAt = nil } else if next == .on { protectedAt = Date() }
             exitCheckedAt = .distantPast
             snap.health.tunnel = .untested
@@ -178,9 +191,8 @@ import AppKit
         sampledAt = Date()
         let chosen = manualPort, compare = compare, used = state == .on ? appliedPort : 0
         Task {
-            let value = await Task.detached(priority: .utility) { 
-                // While on, test the port the tunnel really uses, as long as something answers there.
-                Probe.sample(port: chosen > 0 ? chosen : used > 0 && Probe.listening(used) ? used : 0, compare: compare)
+            let value = await Task.detached(priority: .utility) {
+                Probe.sample(port: chosen, used: used, compare: compare)
             }.value
             sampling = false
             guard !working, chosen == manualPort, compare == self.compare else { return }
@@ -204,7 +216,7 @@ import AppKit
     }
     /// The VPN app came back on another port, or another VPN app was opened.
     private func follow(_ port: Int?) {
-        guard state == .on, manualPort == 0, ready, let port, port != appliedPort, port != followed else { return }
+        guard state == .on, ready, let port, port != appliedPort, port != followed else { return }
         followed = port // one try per port, so a failure cannot repeat forever
         change(.apply, port: port)
     }

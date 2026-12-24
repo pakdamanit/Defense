@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Privileged half of Defense. One call performs one complete change:
-#   on PORT [ENTRY...] | off | forget
+#   on PORT [ENTRY...] | off | forget     PORT is a local proxy port, or "system" for ExpressVPN
 #   setup USER FOLDER   (needs the Mac password; the others do not after this)
 # "on" blocks first and stays on even when the VPN is down.
 # "on" while Defense is already on applies new settings without opening the firewall.
@@ -27,11 +27,27 @@ MARK_TOS=0x10
 # The whole Internet except 0.0.0.0/8. That part must stay out: macOS looks up "0.0.0.0" to find the
 # default gateway for traffic tied to the real network, and a route covering it makes everything
 # the engine sends directly fail with "network is unreachable" (rt_lookup_common in xnu).
-NETS='1.0.0.0/8 2.0.0.0/7 4.0.0.0/6 8.0.0.0/5 16.0.0.0/4 32.0.0.0/3 64.0.0.0/2 128.0.0.0/1'
+# Never 128.0.0.0/1 as one piece: ExpressVPN owns that route, and we would replace and later delete it.
+NETS='1.0.0.0/8 2.0.0.0/7 4.0.0.0/6 8.0.0.0/5 16.0.0.0/4 32.0.0.0/3 64.0.0.0/2 128.0.0.0/2 192.0.0.0/2'
+VPNIF='' SERVERS='' # only used with ExpressVPN, see find_system
 committed=1
 protected=0
 
-fail() { echo "DEFENSE-ERROR $1"; exit 1; }
+why=''
+fail() { why=$1; echo "DEFENSE-ERROR $1"; exit 1; }
+
+# When two VPN apps change the network all the time, these macOS tools can wait for minutes.
+# A tool that runs out of time ends with status 142.
+limit() { perl -e 'alarm shift; exec @ARGV; exit 127' "$@"; }
+for tool in networksetup scutil dscacheutil ipconfig lsof killall; do eval "$tool() { limit 5 $tool \"\$@\"; }"; done
+timer=''
+deadline() { # seconds for the whole change. Then "finish" cleans up.
+  perl -e 'sleep shift; my $top = shift; kill "TERM", $top; my %kids;
+    for (`ps -axo pid=,ppid=`) { my ($p, $q) = split; push @{$kids{$q}}, $p }
+    my @all = @{$kids{$top} || []}; for (my $i = 0; $i < @all; $i++) { push @all, @{$kids{$all[$i]} || []} if $all[$i] != $$ }
+    kill "TERM", grep { $_ != $$ } @all' "$1" $$ >/dev/null 2>&1 </dev/null &
+  timer=$!
+}
 
 unlock() { rm -rf "$B"; }
 lock_run() {
@@ -61,16 +77,20 @@ stop_ours() {
   rm -f "$S/$1"
 }
 
-read_network() {
+read_network() { # "quick" asks the slow tools only after a change
+  local before="${GW:-}|${IFACE:-}" order
   # Skip interface-scoped entries (flag I). Our half routes are not "default".
   set -- $(netstat -rnf inet 2>/dev/null | awk '$1=="default" && $3 !~ /I/ {print $2, $4; exit}')
   GW=${1:-}; IFACE=${2:-}
   case "$IFACE" in ''|utun*|ppp*|ipsec*) return 1;; esac
+  [ "${quick:-0}" = 0 ] || [ "$before" != "$GW|$IFACE" ] || [ -z "${SERVICE:-}" ] || return 0
   UPDNS=$(ipconfig getoption "$IFACE" domain_name_server 2>/dev/null | awk 'NR==1{print $1}')
   case "$UPDNS" in ''|127.*|*[!0-9.]*) UPDNS=$GW;; esac
   case "$UPDNS" in ''|*[!0-9.]*) UPDNS=1.1.1.1;; esac
-  SERVICE=$(networksetup -listnetworkserviceorder 2>/dev/null | awk -v d="Device: $IFACE)" '
-    /^\([0-9*]+\) /{name=substr($0,index($0,") ")+2)} index($0,d){print name; exit}')
+  SERVICE=''
+  order=$(networksetup -listnetworkserviceorder 2>/dev/null); [ $? != 142 ] || return 2
+  SERVICE=$(awk -v d="Device: $IFACE)" '
+    /^\([0-9*]+\) /{name=substr($0,index($0,") ")+2)} index($0,d){print name; exit}' <<<"$order")
 }
 
 socks_hello() { # port -> the two answer bytes in hex
@@ -96,8 +116,23 @@ vpn_chain() { # pid of the first app -> paths, first app first
       awk 'NR==FNR{want[$1]=1; next} ($1 in want)' - <(printf '%s\n' "$listeners") | sort -u)
   done
 }
+# ExpressVPN has no local port. It makes its own tunnel and sends the whole Internet there with two routes,
+# 0/1 and 128/1. Ours are more specific, so traffic enters the Defense tunnel first and leaves through theirs.
+# Its encrypted link goes to one server, for which it adds a host route. Only root can add such a route.
+find_system() { # sets UP, KIND, CORES, VPNIF (empty while disconnected) and SERVERS
+  local table
+  KIND=system; UP=0
+  CORES=$(printf '/Applications/ExpressVPN.app/Contents/MacOS/%s\n' ExpressVPN expressvpn-daemon expressvpn-lightway \
+    expressvpn-lightway-rs expressvpn-openvpn expressvpn-amneziawg-go expressvpn-ss-local)
+  table=$(netstat -rnf inet 2>/dev/null)
+  VPNIF=$(awk -v own="$TUN" '$1=="0/1" && $4 ~ /^utun[0-9]+$/ && $4!=own {print $4; exit}' <<<"$table")
+  SERVERS=$(awk -v gw="$GW" -v dev="$IFACE" '$2==gw && $4==dev && $3 ~ /H/ && $3 ~ /S/ && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $1}' <<<"$table" |
+    sort -u | head -20 | paste -sd' ' -)
+  [ -z "$VPNIF" ] || UP=1
+}
 find_vpn() { # sets UP, KIND and CORES (one path per line). Apps seen before stay known while they are closed.
   local p known=''
+  [ "$PORT" != system ] || { find_system; return 0; }
   KIND=$(sed -n 1p "$S/vpn" 2>/dev/null)
   case "$KIND" in socks|http) known=$(sed 1d "$S/vpn");; *) KIND=socks;; esac
   p=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)
@@ -120,8 +155,8 @@ entry_ok() {
   esac
 }
 strings() { sed -n "$1" "$LIST" | sed 's/.*/"&"/' | paste -sd, -; } # sed program -> JSON strings
-make_config() { # uses LIST PORT KIND CORES IFACE UPDNS
-  local suffixes names networks core dns='' rules='' sets='' version=''
+make_config() { # uses LIST PORT KIND CORES IFACE UPDNS VPNIF
+  local suffixes names networks core dns='' rules='' sets='' version='' vpn
   core="\"process_path\":[$(sed 's/.*/"&"/' <<<"$CORES" | paste -sd, -)]"
   # ".ir" matches every subdomain and "ir" the name itself, never "example-ir".
   suffixes=$(strings 's/^suffix:/./p'); names=$(strings 's/^suffix://p;s/^exact://p'); networks=$(strings 's/^network://p')
@@ -136,6 +171,9 @@ make_config() { # uses LIST PORT KIND CORES IFACE UPDNS
     sets=",\"rule_set\":[{\"type\":\"local\",\"tag\":\"iran\",\"format\":\"binary\",\"path\":\"$P/geoip-ir.srs\"}]"
   fi
   [ "$KIND" != socks ] || version=',"version":"5"'
+  vpn="\"type\":\"$KIND\",\"tag\":\"vpn\",\"server\":\"127.0.0.1\",\"server_port\":$PORT$version"
+  # While ExpressVPN is disconnected the name fits no interface, so nothing can leave.
+  [ "$KIND" != system ] || vpn="\"type\":\"direct\",\"tag\":\"vpn\",\"bind_interface\":\"${VPNIF:-no-vpn}\""
   # The VPN app's own connection leaves directly. Otherwise it would loop back into itself.
   # Browsers fall back from QUIC to HTTPS at once. Local HTTP proxies cannot carry UDP.
   cat <<J
@@ -143,7 +181,7 @@ make_config() { # uses LIST PORT KIND CORES IFACE UPDNS
 "dns":{"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"vpn"},{"type":"udp","tag":"local","server":"$UPDNS","detour":"direct"}],
  "rules":[{$core,"server":"local"}$dns],"final":"remote","strategy":"ipv4_only"},
 "inbounds":[{"type":"tun","tag":"tun","interface_name":"$TUN","address":["172.30.90.1/30"],"mtu":4064,"auto_route":false,"stack":"gvisor"}],
-"outbounds":[{"type":"$KIND","tag":"vpn","server":"127.0.0.1","server_port":$PORT$version},{"type":"direct","tag":"direct","bind_interface":"$IFACE"}],
+"outbounds":[{$vpn},{"type":"direct","tag":"direct","bind_interface":"$IFACE"}],
 "route":{"rules":[
  {$core,"ip_cidr":["172.30.90.0/30"],"port":53,"action":"hijack-dns"},
  {$core,"outbound":"direct"},
@@ -173,6 +211,13 @@ start_engine() {
   done
 }
 way_to() { route -n get "$@" 2>/dev/null | awk '$1=="interface:"{print $2}'; }
+drop_scoped() {
+  local dev net
+  dev=$(cat "$S/scoped" 2>/dev/null)
+  [ -n "$dev" ] || return 0
+  for net in 0.0.0.0/1 128.0.0.0/1; do route -n delete -ifscope "$dev" -inet -net "$net" >/dev/null 2>&1; done
+  rm -f "$S/scoped"
+}
 add_routes() {
   # These routes leave the original default route untouched.
   # macOS drops them with the interface if the engine dies.
@@ -181,6 +226,12 @@ add_routes() {
     route -n add -inet -net "$net" -interface "$TUN" >/dev/null 2>&1 ||
       route -n change -inet -net "$net" -interface "$TUN" >/dev/null 2>&1
   done
+  # ExpressVPN's 0/1 covers 0.0.0.0 (see NETS). These two only count for traffic tied to the real network.
+  drop_scoped
+  if [ "$KIND" = system ]; then
+    echo "$IFACE" >"$S/scoped"
+    for net in 0.0.0.0/1 128.0.0.0/1; do route -n add -ifscope "$IFACE" -inet -net "$net" "$GW" >/dev/null 2>&1; done
+  fi
   # Normal traffic must enter the tunnel, and the engine must still reach the real network.
   [ "$(way_to 1.1.1.1)" = "$TUN" ] && [ "$(way_to -ifscope "$IFACE" 1.1.1.1)" = "$IFACE" ]
 }
@@ -191,7 +242,8 @@ set_dns() {
   [ -n "$SERVICE" ] || return 1
   if [ -f "$S/dns.saved" ] && [ "$(head -1 "$S/dns.saved")" != "$SERVICE" ]; then restore_dns || return 1; fi
   if [ ! -f "$S/dns.saved" ]; then
-    old=$(networksetup -getdnsservers "$SERVICE" 2>/dev/null | grep -E '^[0-9A-Fa-f:.]+$' | grep -Fxv "$TUN_DNS")
+    old=$(networksetup -getdnsservers "$SERVICE" 2>/dev/null); [ $? != 142 ] || return 1 # never save a guess
+    old=$(grep -E '^[0-9A-Fa-f:.]+$' <<<"$old" | grep -Fxv "$TUN_DNS")
     { echo "$SERVICE"; echo "${old:-empty}"; } >"$S/dns.saved.new" && mv "$S/dns.saved.new" "$S/dns.saved" || return 1
   fi
   # The original servers stay as fallback, so a reboot cannot leave the Mac without DNS.
@@ -200,11 +252,12 @@ set_dns() {
   flush_dns
 }
 restore_dns() {
-  local svc
+  local svc now
   [ -f "$S/dns.saved" ] || return 0
   svc=$(head -1 "$S/dns.saved")
   # Leave DNS alone if somebody replaced our setting in the meantime.
-  if networksetup -getdnsservers "$svc" 2>/dev/null | grep -Fxq "$TUN_DNS"; then
+  now=$(networksetup -getdnsservers "$svc" 2>/dev/null); [ $? != 142 ] || return 1
+  if grep -Fxq "$TUN_DNS" <<<"$now"; then
     networksetup -setdnsservers "$svc" $(sed 1d "$S/dns.saved") >/dev/null 2>&1 || return 1
   fi
   rm -f "$S/dns.saved"
@@ -215,6 +268,8 @@ policy() {
   echo 'pass out quick on lo0 all no state'
     # Stateless on purpose: connections that already exist keep working after a reload.
     echo "pass out quick on $TUN all no state"
+    [ -z "$VPNIF" ] || echo "pass out quick on $VPNIF inet all no state"
+    [ -z "$SERVERS" ] || echo "pass out quick on $IFACE inet from any to { $SERVERS } no state"
     echo "pass out quick on $IFACE inet proto udp from any port $MARK_PORTS to any tos $MARK_TOS no state"
     echo "pass out quick on $IFACE inet proto tcp from any port $MARK_PORTS to any flags any tos $MARK_TOS no state"
     # macOS sends keepalives without the TOS bit. A new connection (SYN) always needs it.
@@ -278,13 +333,14 @@ teardown() {
   restore_dns || bad=1
   stop_ours engine.pid "$P/engine"
   for net in $NETS; do route -n delete -inet -net "$net" -interface "$TUN" >/dev/null 2>&1; done
+  drop_scoped
   if [ "$bad" = 0 ]; then rm -f "$M" "$S/active"; else mark Check; fi
   return "$bad"
 }
 bring_up() {
   render "$S/list" || return 1
   stop_ours engine.pid "$P/engine"
-  start_engine && add_routes && set_dns
+  start_engine && add_routes && use_dns
 }
 start_watch() {
   perl -MPOSIX -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; exec @ARGV' /bin/bash -p "$P/defense-root.sh" watch >/dev/null 2>&1 </dev/null &
@@ -292,7 +348,9 @@ start_watch() {
 }
 finish() {
   local code=$?
-  trap - EXIT
+  trap - EXIT; trap '' INT TERM HUP
+  [ -z "$timer" ] || kill "$timer" 2>/dev/null
+  [ "$code" = 0 ] || note "failed: ${why:-stopped}"
   if [ "$committed" = 0 ]; then teardown
   elif [ "$protected" = 1 ]; then start_watch; fi # also after a failed change
   unlock
@@ -301,19 +359,67 @@ finish() {
 
 save_active() {
   printf '%s\n%s\n%s\n%s\n' "$PORT" "$IFACE|$SERVICE" "$KIND" "$CORES" >"$S/active"
-  [ "$UP" = 0 ] || printf '%s\n%s\n' "$KIND" "$CORES" >"$S/vpn"
+  save_link
+  [ "$UP" = 0 ] || [ "$KIND" = system ] || printf '%s\n%s\n' "$KIND" "$CORES" >"$S/vpn"
+}
+save_link() { echo "$VPNIF|$SERVERS" >"$S/link"; }
+# ExpressVPN connects again when it sees a change of the network settings. So with it, change them only
+# when the name server in use is on the local network. Every other one is reached through our tunnel,
+# and the engine answers in its place.
+use_dns() {
+  local first
+  [ "$KIND" = system ] || { set_dns; return; }
+  first=$(scutil --dns 2>/dev/null | awk '$1=="nameserver[0]" {print $3; exit}')
+  if [ -n "$first" ]; then case "$(way_to "$first")" in "$TUN"|"${VPNIF:-$TUN}") return 0;; esac; fi
+  # ExpressVPN may have put back an older setting than ours. The same value again would change nothing.
+  [ ! -f "$S/dns.saved" ] || networksetup -setdnsservers "$SERVICE" empty >/dev/null 2>&1
+  set_dns
+}
+
+# Prints a line when a route was added or removed, at most four per second. Ends together with "watch".
+route_changes() {
+  exec perl -e '$| = 1; my $w = shift; my $p = open(my $f, "-|", "route", "-n", "monitor") or exit;
+    $SIG{PIPE} = $SIG{TERM} = sub { kill 15, $p; exit };
+    while (kill 0, $w) {
+      my $r = ""; vec($r, fileno $f, 1) = 1; next unless select($r, undef, undef, 2) > 0;
+      sysread($f, my $b, 65536) or last;
+      if ($b =~ /^RTM_(ADD|DELETE)/m) { print "x\n"; select(undef, undef, undef, 0.25) }
+    } kill 15, $p' $$
+}
+link_changed() { [ "$VPNIF|$SERVERS" != "$(cat "$S/link" 2>/dev/null)" ]; }
+# The engine finds the same name again by itself. Only another name needs a restart of our tunnel,
+# which is one more network change that ExpressVPN notices.
+new_tunnel() { [ -n "$VPNIF" ] && ! grep -q "\"bind_interface\":\"$VPNIF\"" "$S/config.json"; }
+update_link() { # disconnected, or a new server: only the firewall changes
+  lock_run
+  if [ -f "$S/active" ] && pf_on; then save_link; fi
+  unlock
 }
 
 watch() {
-  local tick=0 dead old was=0
-  while sleep 2; do
+  local tick=0 dead old was=0 away=0 quick last=$SECONDS began event
+  PORT=$(sed -n 1p "$S/active" 2>/dev/null)
+  [ "$PORT" != system ] || exec 3< <(route_changes)
+  while :; do
+    began=$SECONDS; event=0
+    if [ "$PORT" != system ]; then sleep 2
+    elif read -r -t 2 <&3; then event=1
+    elif [ "$SECONDS" = "$began" ]; then sleep 2; fi # nobody reports changes any more
     [ -f "$S/active" ] || exit 0
+    # ExpressVPN gives up soon when it cannot reach a new server, so open the firewall for it at once.
+    if [ "$event" = 1 ] && [ -n "${GW:-}" ] && [ $((SECONDS-last)) -lt 3 ]; then
+      find_system
+      link_changed || continue
+      new_tunnel || { update_link; continue; }
+    fi
+    last=$SECONDS
     PORT=$(sed -n 1p "$S/active"); old=$(sed -n '3,$p' "$S/active")
-    read_network || continue
     tick=$((tick+1)); dead=0
+    quick=1; [ $((tick%5)) != 0 ] || quick=0
+    read_network || continue
     if ! ours engine.pid "$P/engine" || ! tunnel_up; then dead=1; fi
     # Look often at the start and while the VPN app is closed, and rarely while it runs.
-    if [ "$was" = 0 ] || [ "$tick" -le 10 ] || [ $((tick%5)) = 0 ]; then
+    if [ "$PORT" = system ] || [ "$was" = 0 ] || [ "$tick" -le 10 ] || [ $((tick%5)) = 0 ]; then
       find_vpn; was=$UP
       [ "$UP" = 0 ] || [ "$KIND"$'\n'"$CORES" = "$old" ] || dead=1
     fi
@@ -322,6 +428,12 @@ watch() {
       [ "$(wc -c <"$S/engine.log")" -lt 5000000 ] || : >"$S/engine.log"
     fi
     [ -f "$M" ] || mark On
+    if [ "$PORT" = system ] && [ "$dead" = 0 ]; then
+      if new_tunnel; then dead=1 # connected again, maybe under another name
+      elif link_changed; then update_link; fi
+      # Leave the network settings alone for a while, so ExpressVPN can connect again undisturbed.
+      if [ -n "$VPNIF" ]; then away=0; else away=$((away+1)); [ $((away%5)) != 0 ] || use_dns; fi
+    fi
     [ "$dead" = 1 ] || [ "$IFACE|$SERVICE" != "$(sed -n 2p "$S/active")" ] || continue
     lock_run
     # PF keeps blocking direct traffic during the repair.
@@ -357,13 +469,14 @@ setup() { # USER FOLDER
 case "${1:-}" in
 on)
   PORT=${2:-}
-  [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ] || fail port
+  [ "$PORT" = system ] || { [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ]; } || fail port
   shift 2
   for entry in "$@"; do entry_ok "$entry" || fail list; done
   [ -x "$P/engine" ] || fail setup
   mkdir -p "$S"; chown root:0 "$S"; chmod 755 "$S"
   stop_ours watch.pid defense-root.sh
-  lock_run; trap finish EXIT; trap 'exit 1' INT TERM HUP
+  lock_run; trap finish EXIT; trap 'fail timeout' TERM; trap 'exit 1' INT HUP
+  deadline 30
   if [ -f "$S/active" ] && [ -f "$M" ]; then
     # Already on, so only "off" may open the firewall, even if another tool damaged it. Repair it below.
     protected=1
@@ -371,7 +484,7 @@ on)
     teardown || fail cleanup
     committed=0
   fi
-  read_network && [ -n "$SERVICE" ] || fail network
+  read_network; case "$?$SERVICE" in 2*) fail timeout;; 0?*) ;; *) fail network;; esac
   find_vpn
   if [ "$#" = 0 ]; then : >"$S/list.new"; else printf '%s\n' "$@" >"$S/list.new"; fi
   render "$S/list.new" || fail config
@@ -382,7 +495,7 @@ on)
   ifconfig "$TUN" >/dev/null 2>&1 && fail interface
   start_engine || fail engine
   add_routes || fail route
-  set_dns || fail dns
+  use_dns || fail dns
   save_active; mark On; committed=1; protected=1; note on
   echo On
   ;;

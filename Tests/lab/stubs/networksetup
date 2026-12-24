@@ -1,5 +1,7 @@
 #!/bin/bash
 f=/run/dns.manual
+[ ! -e /run/slow ] || exec sleep 100 # this happens when two VPN apps change the network all the time
+[ "$1" != -setdnsservers ] || echo "$*" >>/run/setdns.log
 case "$1" in
 -listnetworkserviceorder) printf '(1) Lab Wi-Fi\n(Hardware Port: Wi-Fi, Device: eth0)\n';;
 -getdnsservers) if [ -s $f ]; then cat $f; else echo "There aren't any DNS Servers set on $2."; fi;;

@@ -70,7 +70,7 @@ import SwiftUI
         check("no startup question while off", !m.suggestStartup)
         check("starts off", m.state == .off && m.page == .home && !m.ready)
         m.toggle(); check("busy while changing", m.working && m.suggestStartup); try await settle()
-        check("one click on, VPN closed or not", m.state == .on && m.protectedAt != nil && !m.needsApply && m.ready && Guard.testPort == 7897)
+        check("one click on, VPN closed or not", m.state == .on && m.protectedAt != nil && !m.needsApply && m.ready && [7897, Probe.express].contains(Guard.testPort))
         m.add("example.com"); check("change is pending", m.needsApply)
         try await Task.sleep(nanoseconds: 1_600_000_000); try await settle()
         check("change becomes active by itself", !m.needsApply && m.state == .on)
@@ -90,11 +90,33 @@ import SwiftUI
         Guard.testError = Issue(Guard.message("DEFENSE-ERROR network\n"))
         m.toggle(); try await settle()
         check("failure is explained", m.state == .off && m.problem.contains("Nothing was changed"))
+        Model.retryDelay = 50_000_000; Guard.testCalls = 0; Guard.testFailOnce = true
+        check("failure on purpose is not repeated", !Guard.issue("DEFENSE-ERROR network").again && !Guard.issue("").again)
+        Guard.testError = Guard.issue("DEFENSE-ERROR timeout\n"); m.toggle()
+        while Guard.testCalls == 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        check("too slow: says it tries again", m.retrying && Look(m).detail.contains("Trying again")); try await settle()
+        check("second try works by itself", m.state == .on && Guard.testCalls == 2 && m.problem.isEmpty && !m.retrying)
+        m.turnOff(); try await settle(); Guard.testFailOnce = false; Guard.testCalls = 0
+        Guard.testError = Guard.issue("DEFENSE-ERROR timeout\n"); m.toggle(); try await settle()
+        check("two tries, not endless", m.state == .off && Guard.testCalls == 2 && m.problem.contains("in time") && !m.retrying)
         Guard.testError = nil
+        let table = "Destination Gateway Flags Netif Expire\n0/1 100.64.0.5 UGScg utun4\ndefault 192.168.1.1 UGScg en0\n"
+        check("finds the ExpressVPN tunnel", Probe.halfRoute(table) == "utun4" && Probe.halfRoute("default 192.168.1.1 UGScg en0") == nil && Probe.halfRoute("0/1 x UGSc utun233") == nil)
+        func pick(_ chosen: Int, _ used: Int, _ connected: Bool, _ open: Bool, _ ports: [Int] = []) -> Int? {
+            Probe.pick(chosen, used, connected: connected, open: open, listening: ports.contains, find: { ports.first })
+        }
+        let x = Probe.express
+        check("connected ExpressVPN wins over a saved port", pick(7897, 0, true, true) == x && pick(7897, 7897, true, true, [7897]) == x && pick(0, 1080, true, true, [1080]) == x)
+        check("dropped ExpressVPN is kept, so it can connect again", pick(7897, x, false, true) == x && pick(7897, x, false, false) == x && pick(0, x, false, true) == x)
+        check("another VPN app never takes over by itself", pick(7897, x, false, true, [7897]) == x && pick(0, x, false, true, [1080]) == x)
+        check("off and on changes to the other VPN app", pick(7897, 0, false, true, [7897]) == 7897 && pick(0, 0, false, true, [1080]) == 1080)
+        check("without ExpressVPN as before", pick(7897, 7897, false, false) == 7897 && pick(0, 1080, false, false, [7890, 1080]) == 1080 && pick(0, 0, false, false) == nil)
+        try Guard.turnOn(routes: [], port: x); check("root part gets a word, not a port", Guard.testPort == x && Probe.name(x) == "ExpressVPN"); try Guard.turnOff()
         check("bad port", !m.setPort("65536") && !m.setPort("x"))
 
         check("test passed", Model.verdict(Health(vpn: .ok(212))) == "Test passed. Your VPN works (212 ms).")
-        check("test: VPN closed", Model.verdict(Health(vpn: .missing)) == "Test failed. Your VPN app is closed.")
+        check("test: VPN closed", Model.verdict(Health(vpn: .missing)) == "Test failed. Your VPN is closed or not connected.")
         check("test: tunnel dead", Model.verdict(Health(vpn: .ok(90), tunnel: .failed)).hasPrefix("Test failed."))
 
         m.problem = ""; Guard.testState = .on; m.syncState(); check("startup question", m.suggestStartup)

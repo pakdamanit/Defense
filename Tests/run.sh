@@ -16,11 +16,12 @@ out=$PWD/.build/test-output
     if entry_ok "$bad"; then echo "FAIL accepts bad entry $bad"; exit 1; fi
   done
   echo 'PASS root part refuses bad entries'
-  P=$PWD/Resources S=$out LIST=$out/list PORT=1080 IFACE=en0 UPDNS=192.0.2.53 TUN=utun233
+  P=$PWD/Resources S=$out LIST=$out/list PORT=1080 IFACE=en0 UPDNS=192.0.2.53 TUN=utun233 VPNIF='' SERVERS=''
   eval "$(grep '^MARK_' Resources/defense-root.sh)"
   n=0
   for list in '' 'suffix:ir exact:example.com network:198.51.100.0/24 network:2001:db8::/32 country:IR local:private' 'exact:example.com' 'suffix:ir' 'country:IR'; do
-    for KIND in socks http; do
+    for KIND in socks http system; do
+      if [ $KIND = system ]; then VPNIF=utun4 SERVERS='192.0.2.8 192.0.2.9'; else VPNIF='' SERVERS=''; fi
       for CORES in /no-vpn-seen-yet $'/Applications/My VPN.app/core\n/Users/x/second'; do
         : >"$LIST"; for e in $list; do entry_ok "$e"; echo "$e" >>"$LIST"; done
         make_config >"$out/config.json"; "$engine" check -c "$out/config.json"; n=$((n+1))

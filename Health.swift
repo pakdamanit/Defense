@@ -19,7 +19,7 @@ enum Reading: Equatable {
         case .restricted: return "Skipped"
         case .failed: return "Failed"
         case .timedOut: return "Timeout"
-        case .missing: return "Not running"
+        case .missing: return "Not connected"
         case .ok(let ms): return "\(ms) ms"
         }
     }
@@ -57,7 +57,7 @@ struct Health {
     var summary: String {
         if !hasNetwork { return "No Internet connection. Check Wi-Fi or cable." }
         if vpn == .untested { return "Checking…" }
-        if vpn == .missing { return "Your VPN app is closed." }
+        if vpn == .missing { return "Your VPN is closed or not connected." }
         if vpn.bar == 0 {
             if direct.bar > 0 { return "VPN problem. Your Internet works, the VPN does not." }
             if direct.bar == 0 { return "Internet problem. Nothing works, even without VPN." }
@@ -124,7 +124,7 @@ extension Probe {
     static func check(port: Int?, interface: String?, state: GuardState, compare: Bool) -> Health {
         var h = Health()
         h.hasNetwork = interface != nil
-        guard let port, listening(port) else { h.vpn = .missing; return h }
+        guard let port, present(port) else { h.vpn = .missing; return h }
         // Two companies, because one site can work while the rest of the Internet does not.
         let google = "https://www.gstatic.com/generate_204", cloudflare = "https://cp.cloudflare.com/generate_204"
         var vpn = Reading.untested, tunnel = Reading.untested, paths = (Reading.disabled, Reading.disabled)
@@ -132,15 +132,16 @@ extension Probe {
         let group = DispatchGroup(), queue = DispatchQueue.global(qos: .utility)
         queue.async(group: group) {
             // Mixed and HTTP ports both answer here. A SOCKS-only port needs the second form.
-            vpn = fetch(google, expected: "204", ["--noproxy", "", "--proxy", "socks5h://127.0.0.1:\(port)"])
-            if vpn.bar == 0 && vpn != .timedOut {
-                vpn = fetch(google, expected: "204", ["--noproxy", "", "--proxy", "http://127.0.0.1:\(port)"])
+            for kind in port == express ? [Engine.ProxyKind.socks] : [.socks, .http] where vpn.bar <= 0 && vpn != .timedOut {
+                guard let way = options(port, kind) else { vpn = .failed; break }
+                vpn = fetch(google, expected: "204", way)
             }
         }
         if state == .on {
             queue.async(group: group) { tunnel = fetch(cloudflare, expected: "204", ["--noproxy", "*", "-4"]) }
         }
-        queue.async(group: group) { paths = comparePaths(enabled: compare, interface: interface, state: state) }
+        // ExpressVPN takes over the real network too, so there is nothing to compare with.
+        queue.async(group: group) { paths = comparePaths(enabled: compare, interface: port == express ? nil : interface, state: state) }
         group.wait()
         // Only one path answered. Ask the silent one for the other site: is it the path, or only that site?
         if state == .on && (vpn.bar > 0) != (tunnel.bar > 0) {
@@ -148,7 +149,7 @@ extension Probe {
                 let again = fetch(google, expected: "204", ["--noproxy", "*", "-4"])
                 if again.bar > 0 { tunnel = again; h.partial = true }
             } else {
-                let again = fetch(cloudflare, expected: "204", ["--noproxy", "", "--proxy", scheme(proxyKind(port) ?? .socks) + "://127.0.0.1:\(port)"])
+                let again = options(port, nil).map { fetch(cloudflare, expected: "204", $0) } ?? .failed
                 if again.bar > 0 { vpn = again; h.partial = true }
             }
         }

@@ -11,7 +11,7 @@ import AppKit
         switch m.work {
         case .on, .off:
             title = m.work == .on ? "Turning on…" : "Turning off…"
-            detail = m.ready ? "This takes a few seconds." : "macOS asks for your password. This is only for the first time."
+            detail = m.retrying ? "The first try did not work. Trying again…" : m.ready ? "This takes a few seconds." : "macOS asks for your password. This is only for the first time."
             (symbol, button, color, menuColor) = ("shield.lefthalf.filled", "Please wait…", .orange, .systemOrange)
             return
         case .apply, nil: break // a list change keeps the normal picture, so nothing flickers
@@ -21,6 +21,9 @@ import AppKit
         case .on where !h.hasNetwork:
             (title, detail) = ("Protected, no Internet", "Your Mac is not connected to a network. Check Wi-Fi or cable.")
             (symbol, button, color, menuColor) = ("exclamationmark.shield.fill", "Turn off Defense", .orange, .systemOrange)
+        case .on where h.vpn.bar == 0 && m.appliedPort == Probe.express:
+            (title, detail) = ("Protected, waiting for VPN", "ExpressVPN is not connected, so your traffic is blocked. To use another VPN app, turn Defense off and on.")
+            (symbol, button, color, menuColor) = ("lock.shield.fill", "Turn off Defense", .orange, .systemOrange)
         case .on where h.vpn.bar == 0:
             (title, detail) = ("Protected, waiting for VPN", "The VPN does not answer, so your traffic is blocked. It works again by itself when the VPN connects.")
             (symbol, button, color, menuColor) = ("lock.shield.fill", "Turn off Defense", .orange, .systemOrange)
@@ -274,10 +277,10 @@ struct Panel: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text("VPN app port").font(.headline)
                 HStack {
-                    TextField(m.snap.port.map { "Automatic (\($0))" } ?? "Automatic", text: $port).textFieldStyle(.roundedBorder).onSubmit(savePort)
+                    TextField(m.snap.port.map { "Automatic (\(Probe.name($0)))" } ?? "Automatic", text: $port).textFieldStyle(.roundedBorder).onSubmit(savePort)
                     Button("Save", action: savePort)
                 }
-                Text(portNotice.isEmpty ? "Leave empty to find it automatically." : portNotice).font(.caption).foregroundStyle(.secondary)
+                Text(portNotice.isEmpty ? "Leave empty to find it automatically. ExpressVPN needs no port." : portNotice).font(.caption).foregroundStyle(.secondary)
             }.card()
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -302,7 +305,7 @@ struct Panel: View {
             }.card()
             VStack(alignment: .leading, spacing: 5) {
                 Text("Good to know").font(.headline)
-                Text("• Keep TUN mode off in your VPN app.\n• Sites your VPN app itself sends direct are not blocked.\n• VPN cannot connect? Keep Defense on. Add your VPN server's name to the Direct list.\n• After a restart, nothing is blocked until Defense is on.")
+                Text("• Keep TUN mode off in your VPN app. ExpressVPN is fine.\n• Sites your VPN app itself sends direct are not blocked.\n• VPN cannot connect? Keep Defense on. Add your VPN server's name to the Direct list.\n• After a restart, nothing is blocked until Defense is on.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.card()
             if m.ready && m.state == .off && !m.working {

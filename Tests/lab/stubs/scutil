@@ -1,0 +1,2 @@
+#!/bin/bash
+awk '$1=="nameserver" {print "  nameserver[" n++ "] : " $2}' /etc/resolv.conf

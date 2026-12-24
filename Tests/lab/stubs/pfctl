@@ -37,6 +37,7 @@ if '-f' in a:
         open(saved,'w').write(text); os.path.exists(off) or load(rs)
 elif '-d' in a: nft('table inet pf {}\nflush table inet pf\n'); open(off,'w').close() # another tool switches PF off
 elif '-E' in a:
+    if os.path.exists('/run/pf.hang'): import time; time.sleep(100)
     if os.path.exists(off):
         os.remove(off); load([r for r in map(rule,open(saved).read().splitlines()) if r] if os.path.exists(saved) else [])
     print('Token : 4242')

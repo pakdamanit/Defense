@@ -11,7 +11,7 @@ A small macOS menu bar app that blocks your traffic when your VPN drops (a "kill
 ## What it does
 
 - One button: on or off.
-- Works with any VPN app that has a local proxy port (SOCKS or HTTP). Defense makes its own tunnel to that port.
+- Works with any VPN app that has a local proxy port (SOCKS or HTTP), and with ExpressVPN, which has no port. Defense makes its own tunnel to it.
 - If the VPN drops, traffic stops. It works again by itself when the VPN is back.
 - **Direct list:** sites, IP ranges and countries that should skip the VPN, such as `.ir`. They see your real IP.
 - Shows VPN response time, traffic, the country that sites see, time zone match and DNS privacy.
@@ -29,7 +29,8 @@ macOS asks for your password the first time you turn Defense on, and again after
 
 ## Good to know
 
-- Keep TUN mode off in your VPN app.
+- Keep TUN mode off in your VPN app. ExpressVPN is the exception: Defense goes through its tunnel. Other VPNs that take over the whole Mac are not tested.
+- Do not keep ExpressVPN and another VPN app with "System proxy" open together. They can keep changing the network settings against each other. To change from one VPN to another, turn Defense off and on.
 - After a restart, nothing is blocked until the app is open and Defense is on. Turn on "Open at startup".
 - Sites that your VPN app itself sends direct are not blocked. Its own DNS lookups also go direct.
 - Any program that runs as your user can turn Defense off.
@@ -47,7 +48,7 @@ macOS asks for your password the first time you turn Defense on, and again after
 
 ## How it works
 
-Apps → tunnel (`utun233`) → your VPN app's local port → Internet. The macOS firewall (PF) only lets the engine and the VPN app out.
+Apps → tunnel (`utun233`) → your VPN app's local port, or ExpressVPN's tunnel → Internet. The macOS firewall (PF) only lets the engine and the VPN app out.
 More details, in Persian: [DEFENSE_DESIGN_FA.md](DEFENSE_DESIGN_FA.md).
 
 ## Third-party parts

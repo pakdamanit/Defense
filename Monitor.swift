@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Darwin
 import SystemConfiguration
 
@@ -97,7 +98,47 @@ enum Probe {
         }
     }
 
+    /// ExpressVPN has no local port. This number, which no port can have, stands for it.
+    static let express = 65536
+    private static let expressApp = "/Applications/ExpressVPN.app"
+    static func name(_ port: Int) -> String { port == express ? "ExpressVPN" : String(port) }
+
+    /// ExpressVPN's own tunnel, or nil while it is disconnected. Same rule as find_system in defense-root.sh.
+    static func expressTunnel() -> String? {
+        guard FileManager.default.fileExists(atPath: expressApp) else { return nil }
+        return halfRoute(run("/usr/sbin/netstat", ["-rnf", "inet"]).1)
+    }
+    static func halfRoute(_ table: String) -> String? {
+        for line in table.split(whereSeparator: \.isNewline) {
+            let columns = line.split(whereSeparator: \.isWhitespace)
+            if columns.count >= 4, columns[0] == "0/1", columns[3].hasPrefix("utun"), columns[3] != "utun233" { return String(columns[3]) }
+        }
+        return nil
+    }
+    static var expressOpen: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: "com.express.vpn").isEmpty }
+    /// The VPN is there. It may still not reach the Internet.
+    static func present(_ port: Int) -> Bool { port == express ? expressTunnel() != nil : listening(port) }
+    /// curl options that send a request through the VPN itself. Nil when the VPN is not there.
+    static func options(_ port: Int, _ kind: Engine.ProxyKind?) -> [String]? {
+        if port == express { return expressTunnel().map { ["--noproxy", "*", "-4", "--interface", $0] } }
+        return (kind ?? proxyKind(port)).map { ["--noproxy", "", "--proxy", scheme($0) + "://127.0.0.1:\(port)"] }
+    }
+
     static let usualPorts = [7897, 7890, 10808, 1080, 1087, 2080, 10809]
+    /// Which VPN to go through. "chosen" is the port from Settings, "used" the one of the running tunnel, 0 for none.
+    /// A connected ExpressVPN comes first, because it carries the whole Mac, other VPN apps too.
+    /// A running tunnel never leaves it by itself. Otherwise ExpressVPN could not connect again after a short drop,
+    /// and another app that is open without a VPN connection would show the real IP.
+    static func pick(chosen: Int, used: Int) -> Int? {
+        pick(chosen, used, connected: expressTunnel() != nil, open: expressOpen, listening: listening, find: findPort)
+    }
+    static func pick(_ chosen: Int, _ used: Int, connected: Bool, open: Bool, listening: (Int) -> Bool, find: () -> Int?) -> Int? {
+        if connected || used == express { return express }
+        if chosen > 0 && listening(chosen) { return chosen }
+        if chosen > 0 { return open ? express : chosen }
+        if used > 0 && listening(used) { return used }
+        return find() ?? (open ? express : nil)
+    }
     /// Any VPN app works as long as it opens a local proxy port.
     static func findPort() -> Int? {
         let settings = SCDynamicStoreCopyProxies(nil) as? [String:Any] ?? [:]
@@ -124,21 +165,25 @@ enum Probe {
         return nil
     }
 
-    static func sample(port chosen: Int, compare: Bool) -> Snapshot {
+    static func sample(port chosen: Int, used: Int, compare: Bool) -> Snapshot {
         var s = Snapshot()
-        s.port = chosen > 0 ? chosen : findPort()
+        s.port = pick(chosen: chosen, used: used)
         s.interface = primaryInterface()
         s.traffic = traffic(s.interface)
         let state = Guard.state
         s.health = check(port: s.port, interface: s.interface, state: state, compare: compare)
-        if state == .on, let first = dnsServers().first { s.dnsSafe = first == tunnelDNS }
+        if state == .on, let first = dnsServers().first { s.dnsSafe = first == tunnelDNS || insideTunnel(first) }
         return s
     }
 
+    /// ExpressVPN sets its own name server, which is only reached inside its tunnel. That is safe too.
+    static func insideTunnel(_ address: String) -> Bool {
+        run("/sbin/route", ["-n", "get", address]).1.contains("interface: utun")
+    }
+
     static func exit(_ port: Int) -> Exit? {
-        guard let kind = proxyKind(port) else { return nil }
-        let (code, text) = run("/usr/bin/curl", ["-q", "--noproxy", "", "--proxy", scheme(kind) + "://127.0.0.1:\(port)",
-                                                 "--max-time", "8", "-s", "https://www.cloudflare.com/cdn-cgi/trace"])
+        guard let way = options(port, nil) else { return nil }
+        let (code, text) = run("/usr/bin/curl", ["-q"] + way + ["--max-time", "8", "-s", "https://www.cloudflare.com/cdn-cgi/trace"])
         return code == 0 ? Exit.parse(text) : nil
     }
 }

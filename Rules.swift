@@ -3,7 +3,8 @@ import Darwin
 
 struct Issue: LocalizedError {
     var errorDescription: String?
-    init(_ text: String) { errorDescription = text }
+    var again = false // a second try may work
+    init(_ text: String, again: Bool = false) { errorDescription = text; self.again = again }
 }
 
 struct Route: Codable, Hashable, Identifiable {

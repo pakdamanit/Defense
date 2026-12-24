@@ -86,6 +86,58 @@ ip link add t9 type dummy; ip link set t9 up; ip route add 0.0.0.0/1 dev t9
 t 'route that hides the gateway: refused, not a dead Internet' '[ "$(on | tail -1)" = "DEFENSE-ERROR route" ]'; ip link del t9
 t 'route failure rolls back' clean
 
+# ExpressVPN: no local port, but its own tunnel, two half routes and a host route to its server.
+pkill vpnapp; X=/Applications/ExpressVPN.app/Contents/MacOS; mkdir -p $X; cp /engine $X/expressvpn-lightway-rs
+xon() { R on system $LIST; }
+express() { # interface name
+  sed -E 's/"inbounds":\[[^]]*\]/"inbounds":[{"type":"tun","interface_name":"'$1'","address":["100.64.0.6\/30"],"auto_route":false,"stack":"gvisor"}]/; s/vpn.example.com/45.90.9.10/' /run/vpn.good >/run/x.json
+  ip route replace 45.90.9.10 via 45.90.0.2 dev eth0
+  nohup $X/expressvpn-lightway-rs run -c /run/x.json >>/run/vpn.log 2>&1 &
+  for i in $(seq 30); do ip link show $1 >/dev/null 2>&1 && break; sleep 0.1; done
+  ip route add 0.0.0.0/1 dev $1; ip route add 128.0.0.0/1 dev $1
+}
+unexpress() { pkill -f expressvpn-lightway; sleep 1; ip route del 45.90.9.10 2>/dev/null; }
+express utun4; t 'ExpressVPN: the test itself works' 'until_ok via_vpn'
+t 'ExpressVPN connected: turn on works' '[ "$(xon | tail -1)" = On ]'
+t 'ExpressVPN: sites go through it' 'until_ok via_vpn && ip route get 45.90.9.9 | grep -q utun233 && ip route get 200.1.1.1 | grep -q utun233'
+t 'ExpressVPN: direct list works' '[ "$(site shop.ir)" = $ME ] && [ "$(site iran-hosted.com)" = $ME ]'
+t 'ExpressVPN: app bound to Wi-Fi cannot bypass' '! curl -s -m 3 --interface eth0 http://45.90.9.9/ >/dev/null'
+before=$(leaks); unexpress
+t 'ExpressVPN dropped: blocked' '! site www.example.com >/dev/null && ! site 45.90.9.9 >/dev/null && sleep 5 && ! site 45.90.9.9 >/dev/null'
+t 'ExpressVPN dropped: no packet left the Mac' '[ "$before" = "$(leaks)" ]'
+t 'ExpressVPN dropped: its way out is closed again' '! grep -q "utun4 \|45.90.9.10" "$S/policy.pf"'
+echo 'nameserver 45.90.0.2' >/etc/resolv.conf; t 'ExpressVPN dropped: old DNS setting is replaced' 'until_ok "grep -q 172.30.90.2 /etc/resolv.conf"'
+express utun7; t 'ExpressVPN back under another name: works by itself' 'until_ok via_vpn'
+t 'ExpressVPN: turn off keeps its routes' '[ "$(R off | tail -1)" = Off ] && clean && ip route | grep -q "^0.0.0.0/1 dev utun7" && ip route | grep -q "^128.0.0.0/1 dev utun7" && [ ! -s /run/scoped.eth0 ] && via_vpn'
+unexpress; t 'ExpressVPN closed: turn on works' '[ "$(xon | tail -1)" = On ] && ! site 45.90.9.9 >/dev/null'
+express utun4; t 'ExpressVPN connects later: works by itself' 'until_ok via_vpn'
+unexpress; vpn; t 'change from ExpressVPN to a port' '[ "$(on | tail -1)" = On ] && until_ok via_vpn && [ ! -e "$S/scoped" ] && ! grep -q utun4 "$S/policy.pf"'
+R off >/dev/null; t 'ExpressVPN: nothing is left behind' clean
+pkill vpnapp; echo 'nameserver 100.64.100.1' >/etc/resolv.conf; : >/run/setdns.log
+express utun4; t 'ExpressVPN with its own DNS: turn on works' '[ "$(xon | tail -1)" = On ] && until_ok via_vpn'
+sleep 5; engine=$(cat "$S/engine.pid")
+at=$(date +%s%N); ip route add 45.90.9.11 via 45.90.0.2 dev eth0
+for i in $(seq 100); do grep -q '45.90.9.11' "$S/policy.pf" && break; sleep 0.02; done; ms=$(( ($(date +%s%N)-at)/1000000 ))
+t "ExpressVPN: a new server is allowed at once ($ms ms)" '[ $ms -lt 1000 ]'; ip route del 45.90.9.11
+unexpress; sleep 3; express utun4
+t 'ExpressVPN connects again: works, the tunnel did not restart' 'until_ok via_vpn && [ "$engine" = "$(cat "$S/engine.pid")" ]'
+t 'ExpressVPN: network settings never changed' '[ ! -s /run/setdns.log ] && [ ! -e "$S/dns.saved" ]'
+for i in $(seq 60); do ip route add 45.90.8.$i via 45.90.0.2 dev eth0; ip route del 45.90.8.$i; sleep 0.1; done
+t 'ExpressVPN: many network changes do no harm' 'until_ok via_vpn && [ "$engine" = "$(cat "$S/engine.pid")" ] && [ "$(cat /var/run/com.hamed.Defense.mode)" = On ]'
+R off >/dev/null; unexpress; echo 'nameserver 45.90.0.2' >/etc/resolv.conf; sleep 3
+t 'ExpressVPN: listener ends with Defense' 'clean && ! pgrep -f RTM_ADD.DELETE >/dev/null && ! pgrep -f "route_changes" >/dev/null'
+
+# macOS tools that hang. Turning on must end by itself, clean up, and work the next time.
+vpn; touch /run/slow; at=$SECONDS; o=$(on | tail -1); rm /run/slow
+t "network settings hang: ends in time ($((SECONDS-at)) s), says so" '[ "$o" = "DEFENSE-ERROR timeout" ] && [ $((SECONDS-at)) -lt 20 ] && clean'
+touch /run/pf.hang; at=$SECONDS; o=$(on | tail -1); rm /run/pf.hang
+t "something else hangs: ends in time ($((SECONDS-at)) s), says so" '[ "$o" = "DEFENSE-ERROR timeout" ] && [ $((SECONDS-at)) -lt 45 ] && clean'
+t 'the next try works' '[ "$(on | tail -1)" = On ] && until_ok via_vpn'
+touch /run/slow; sleep 25; t 'network settings hang while on: stays on and works' '[ "$(cat /var/run/com.hamed.Defense.mode)" = On ] && via_vpn'
+at=$SECONDS; o=$(on | tail -1); t "hang while already on: reported, still protected" '[ "$o" = "DEFENSE-ERROR timeout" ] && [ -e "$S/active" ] && nft list ruleset | grep -q drop'
+o=$(R off | tail -1); t 'hang while turning off: tells it is not complete' '[ "$o" = "DEFENSE-ERROR cleanup" ] && [ -e "$S/dns.saved" ]'
+rm /run/slow; t 'turn off again: everything restored' '[ "$(R off | tail -1)" = Off ] && clean'
+
 o=$(on); t 'turn on with VPN connected' '[ "$(tail -1 <<<"$o")" = On ]'
 t 'normal site goes through VPN' 'until_ok via_vpn'
 t 'HTTPS works' '[ "$(curl -s -m 6 -o /dev/null -w "%{http_code}" https://www.gstatic.com/generate_204)" = 204 ]'
